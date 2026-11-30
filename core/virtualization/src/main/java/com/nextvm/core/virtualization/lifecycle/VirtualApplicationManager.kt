@@ -95,20 +95,20 @@ private var v155InitTraceStarted = false
 @Volatile
 private var v155InitTraceStoppedByClick = false
 
-// v156: login-page load trace (LoginActivity first resume,
+// v157: login-page load trace (triggered from onCreate, covers the ~1.4s onCreate gap) (LoginActivity first resume,
 // once per process). The init trace only covers the
 // Application burst — 9626's init table has 1,693 methods
 // and no LoginActivity at all — so the load window was
 // never method-traced. 256MB buffer (the deferred fallback
 // from v151/v154), 20s window, same filter pass.
 @Volatile
-private var v156LoadTraceStarted = false
+private var v157LoadTraceStarted = false
 
 @Volatile
-private var v156LoadTraceStoppedByClick = false
+private var v157LoadTraceStoppedByClick = false
 
 @Volatile
-private var v156LoadTraceFiltered = false
+private var v157LoadTraceFiltered = false
 
 /**
  * v155: stop-before-start for the click traces (kept from v153,
@@ -132,8 +132,8 @@ private fun v155StopBeforeStart(dir: java.io.File, tag: String) {
         // click stopped it too — its delayed stop must skip
         // itself and its filter must run here, or the load
         // trace file is never filtered.
-        if (v156LoadTraceStarted) {
-            v156LoadTraceStoppedByClick = true
+        if (v157LoadTraceStarted) {
+            v157LoadTraceStoppedByClick = true
         }
         val initFile = java.io.File(
             dir, "v155-trace-" + android.os.Process.myPid() + "-1.trace"
@@ -141,19 +141,19 @@ private fun v155StopBeforeStart(dir: java.io.File, tag: String) {
         Thread({
             filterV154Trace(initFile, dir)
         }, "v155-trace-filter").start()
-        if (v156LoadTraceStarted && !v156LoadTraceFiltered) {
-            v156LoadTraceFiltered = true
+        if (v157LoadTraceStarted && !v157LoadTraceFiltered) {
+            v157LoadTraceFiltered = true
             val loadFile = java.io.File(
                 dir,
-                "v156-load-trace-" + android.os.Process.myPid() +
+                "v157-load-trace-" + android.os.Process.myPid() +
                     "-1.trace"
             )
             Thread({
                 filterV154Trace(
                     loadFile, dir,
-                    "v156-load-filtered.log", "v156-load"
+                    "v157-load-filtered.log", "v157-load"
                 )
-            }, "v156-load-filter").start()
+            }, "v157-load-filter").start()
         }
     } catch (e: Throwable) {
         GuestBreadcrumb.log(
@@ -207,8 +207,8 @@ private fun startV154InitTrace() {
     }
 }
 
-private fun startV156LoadTrace() {
-    if (v156LoadTraceStarted) return
+private fun startV157LoadTrace() {
+    if (v157LoadTraceStarted) return
     try {
         val dir = GuestBreadcrumb.filesDir() ?: return
         // Stop the init trace first (its 20s timer has not
@@ -217,49 +217,49 @@ private fun startV156LoadTrace() {
         // started flag is set AFTER this call so the
         // stop-before-start does not mark the load trace
         // itself as stopped-by-click before it starts.
-        v155StopBeforeStart(dir, "v156-load")
-        v156LoadTraceStarted = true
+        v155StopBeforeStart(dir, "v157-load")
+        v157LoadTraceStarted = true
         val traceFile = java.io.File(
             dir,
-            "v156-load-trace-" + android.os.Process.myPid() + "-1.trace"
+            "v157-load-trace-" + android.os.Process.myPid() + "-1.trace"
         )
         android.os.Debug.startMethodTracing(
             traceFile.absolutePath, 256 * 1024 * 1024
         )
-        GuestBreadcrumb.log("v156-load-trace start file=" + traceFile.name)
+        GuestBreadcrumb.log("v157-load-trace start file=" + traceFile.name)
         android.os.Handler(
             android.os.Looper.getMainLooper()
         ).postDelayed({
-            if (v156LoadTraceStoppedByClick) {
+            if (v157LoadTraceStoppedByClick) {
                 GuestBreadcrumb.log(
-                    "v156-load-trace stop skipped already stopped by click"
+                    "v157-load-trace stop skipped already stopped by click"
                 )
             } else {
                 try {
                     android.os.Debug.stopMethodTracing()
                     GuestBreadcrumb.log(
-                        "v156-load-trace stop delayed file=" + traceFile.name
+                        "v157-load-trace stop delayed file=" + traceFile.name
                     )
                 } catch (e: Throwable) {
                     GuestBreadcrumb.log(
-                        "v156-load-trace stop failed " +
+                        "v157-load-trace stop failed " +
                             "${e.javaClass.simpleName}: " + e.message
                     )
                 }
-                if (!v156LoadTraceFiltered) {
-                    v156LoadTraceFiltered = true
+                if (!v157LoadTraceFiltered) {
+                    v157LoadTraceFiltered = true
                     Thread({
                         filterV154Trace(
                             traceFile, dir,
-                            "v156-load-filtered.log", "v156-load"
+                            "v157-load-filtered.log", "v157-load"
                         )
-                    }, "v156-load-filter").start()
+                    }, "v157-load-filter").start()
                 }
             }
         }, 20000L)
     } catch (e: Throwable) {
         GuestBreadcrumb.log(
-            "v156-load-trace start failed " +
+            "v157-load-trace start failed " +
                 "${e.javaClass.simpleName}: " + e.message
         )
     }
@@ -743,6 +743,15 @@ class VirtualApplicationManager @Inject constructor(
                     ) {
                         GuestBreadcrumb.log("cb onActivityCreated " + a.javaClass.name)
                         disableAutofillForGuestActivity(a)
+                        // v157: trigger load trace from onCreate
+                        // so LoginActivity.onCreate is inside the
+                        // window (covers the ~1.4s init gap).
+                        // startV157LoadTrace is once-per-process.
+                        if (a.javaClass.name ==
+                            "com.cmccit.loginmodule.ac.LoginActivity"
+                        ) {
+                            startV157LoadTrace()
+                        }
                         if (!firstActivityProbed) {
                             firstActivityProbed = true
                             val rec = applications.values.firstOrNull {
@@ -766,7 +775,7 @@ class VirtualApplicationManager @Inject constructor(
                         if (a.javaClass.name ==
                             "com.cmccit.loginmodule.ac.LoginActivity"
                         ) {
-                            startV156LoadTrace()
+                            startV157LoadTrace()
                         }
                         // v124: every resume re-checks the login button
                         // (fragment tab switches do not resume a new
