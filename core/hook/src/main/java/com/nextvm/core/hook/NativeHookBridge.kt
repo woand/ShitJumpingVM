@@ -265,13 +265,13 @@ class NativeHookBridge @Inject constructor() {
             loaders: List<Pair<String, ClassLoader?>>,
             logFile: java.io.File
         ): String {
-            if (!nativeLibLoaded) return "v161-lsplant lib-not-loaded"
+            if (!nativeLibLoaded) return "v162-lsplant lib-not-loaded"
             val initOk = try {
                 nativeLsplantInitResult()
             } catch (t: Throwable) {
-                return "v161-lsplant init-check-threw ${t.javaClass.simpleName}"
+                return "v162-lsplant init-check-threw ${t.javaClass.simpleName}"
             }
-            if (!initOk) return "v161-lsplant init-failed"
+            if (!initOk) return "v162-lsplant init-failed"
             // Expand to parent chains, dedup loader objects.
             val expanded = mutableListOf<Pair<String, ClassLoader>>()
             val seenLoaders = mutableListOf<ClassLoader>()
@@ -305,15 +305,73 @@ class NativeHookBridge @Inject constructor() {
                 }
             } catch (_: Throwable) {
             }
+            // v162: enumerate ClassLoader.classes (defined
+            // classes) of every expanded loader. v161 evidence
+            // (session 26705): bridge hooks fired in the first
+            // process but ctl-loginResume never fired despite
+            // LoginActivity resuming — the activity's actual
+            // class is a different copy than forName(guestCl)
+            // returns. Copies defined by any reachable loader
+            // show up here even when forName resolves another.
+            val targetNames = retCodeTargets.map { it[0] }.toSet()
+            val copies = mutableMapOf<String, MutableList<Pair<String, Class<*>>>>()
+            try {
+                val lines = mutableListOf<String>()
+                for ((via, loader) in expanded) {
+                    val defined = definedClasses(loader)
+                    var matched = 0
+                    for (clazz in defined) {
+                        if (clazz.name in targetNames) {
+                            matched++
+                            copies.getOrPut(clazz.name) { mutableListOf() }
+                                .add("enum-$via" to clazz)
+                        }
+                    }
+                    lines.add(
+                        "label=classes via=$via defined=${defined.size} " +
+                            "matched=$matched"
+                    )
+                }
+                for ((name, list) in copies) {
+                    val ids = list.joinToString(";") { (via, clazz) ->
+                        "$via cls=${System.identityHashCode(clazz).toString(16)}" +
+                            " cl=${System.identityHashCode(clazz.classLoader).toString(16)}"
+                    }
+                    lines.add("label=copies name=$name count=${list.size} [$ids]")
+                }
+                synchronized(logFile) {
+                    logFile.appendText(lines.joinToString("\n") + "\n")
+                }
+            } catch (_: Throwable) {
+            }
             val results = mutableListOf<String>()
             for (target in retCodeTargets) {
                 val className = target[0]
                 val methodName = target[1]
                 val label = target[2]
                 val logValue = target[3] == "true"
+                // Candidate copies: forName per loader plus every
+                // enumerated copy, dedup by class identity.
+                val candidates = mutableListOf<Pair<String, Class<*>>>()
                 for ((via, loader) in expanded) {
                     try {
                         val clazz = Class.forName(className, false, loader)
+                        if (candidates.none { it.second === clazz }) {
+                            candidates.add(via to clazz)
+                        }
+                    } catch (t: Throwable) {
+                        results.add(
+                            "$label=threw-${t.javaClass.simpleName} via=$via"
+                        )
+                    }
+                }
+                for ((via, clazz) in copies[className].orEmpty()) {
+                    if (candidates.none { it.second === clazz }) {
+                        candidates.add(via to clazz)
+                    }
+                }
+                for ((via, clazz) in candidates) {
+                    try {
                         val clsId = System.identityHashCode(clazz).toString(16)
                         val definer = clazz.classLoader
                         val clId = System.identityHashCode(definer).toString(16)
@@ -361,7 +419,7 @@ class NativeHookBridge @Inject constructor() {
                 }
             } catch (_: Throwable) {
             }
-            return "v161-lsplant " + results.joinToString(" ")
+            return "v162-lsplant " + results.joinToString(" ")
         }
 
         // v161: reflect DexPathList.dexElements of a loader;
@@ -393,6 +451,32 @@ class NativeHookBridge @Inject constructor() {
                 "dexElements=${elements.size} [$desc]"
             } catch (t: Throwable) {
                 "dexElements=threw-${t.javaClass.simpleName}"
+            }
+        }
+
+        // v162: snapshot of ClassLoader.classes (classes this
+        // loader defined). Empty on any reflection failure.
+        private fun definedClasses(loader: ClassLoader): List<Class<*>> {
+            return try {
+                var cls: Class<*>? = loader.javaClass
+                var field: java.lang.reflect.Field? = null
+                while (cls != null && field == null) {
+                    field = try {
+                        cls.getDeclaredField("classes")
+                    } catch (_: NoSuchFieldException) {
+                        null
+                    }
+                    cls = cls.superclass
+                }
+                if (field == null) return emptyList()
+                field.isAccessible = true
+                val vector = field.get(loader) as? java.util.Vector<*>
+                    ?: return emptyList()
+                synchronized(vector) {
+                    vector.filterIsInstance<Class<*>>()
+                }
+            } catch (_: Throwable) {
+                emptyList()
             }
         }
     }

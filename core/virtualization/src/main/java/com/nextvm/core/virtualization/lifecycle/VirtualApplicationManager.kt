@@ -527,7 +527,7 @@ class VirtualApplicationManager @Inject constructor(
                     // Install on a background thread (guest class
                     // loading may trigger shell decryption) with
                     // retries; status lands in the breadcrumb +
-                    // v161-retcode.log. Late attempts at
+                    // v162-retcode.log. Late attempts at
                     // LoginActivity/AuthenticationActivity
                     // created/resume (see
                     // registerBreadcrumbCallbacks). v160 resolves
@@ -543,7 +543,7 @@ class VirtualApplicationManager @Inject constructor(
                             "ctx" to Thread.currentThread()
                                 .contextClassLoader
                         )
-                        val logFile = java.io.File(fwApp.filesDir, "v161-retcode.log")
+                        val logFile = java.io.File(fwApp.filesDir, "v162-retcode.log")
                         Thread({
                             var attempt = 0
                             while (attempt < 10) {
@@ -551,7 +551,7 @@ class VirtualApplicationManager @Inject constructor(
                                 val status = try {
                                     NativeHookBridge.installRetCodeHooks(loaders, logFile)
                                 } catch (t: Throwable) {
-                                    "v161-lsplant install-threw ${t.javaClass.simpleName}"
+                                    "v162-lsplant install-threw ${t.javaClass.simpleName}"
                                 }
                                 GuestBreadcrumb.log("$status attempt=$attempt where=bind")
                                 if (status.contains("retCode=ok") &&
@@ -566,7 +566,7 @@ class VirtualApplicationManager @Inject constructor(
                                     break
                                 }
                             }
-                        }, "v161-lsplant-install").apply { isDaemon = true }.start()
+                        }, "v162-lsplant-install").apply { isDaemon = true }.start()
                     }
                     return fwApp
                 }
@@ -795,15 +795,15 @@ class VirtualApplicationManager @Inject constructor(
             "act" to activity.javaClass.classLoader,
             "ctx" to Thread.currentThread().contextClassLoader
         )
-        val logFile = java.io.File(app.filesDir, "v161-retcode.log")
+        val logFile = java.io.File(app.filesDir, "v162-retcode.log")
         Thread({
             val status = try {
                 NativeHookBridge.installRetCodeHooks(loaders, logFile)
             } catch (t: Throwable) {
-                "v161-lsplant install-threw ${t.javaClass.simpleName}"
+                "v162-lsplant install-threw ${t.javaClass.simpleName}"
             }
             GuestBreadcrumb.log("$status where=$where")
-        }, "v161-lsplant-late").apply { isDaemon = true }.start()
+        }, "v162-lsplant-late").apply { isDaemon = true }.start()
     }
 
     private fun registerBreadcrumbCallbacks(app: Application) {
