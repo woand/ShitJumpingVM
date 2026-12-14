@@ -127,6 +127,144 @@ class NativeHookBridge @Inject constructor() {
 
         @JvmStatic
         external fun nativeDumpConnectProbe(): String?
+
+        // ------------------------------------------------------------
+        // v158: LSPlant ART method hooks to capture live retCode /
+        // busCode values. Method traces record names only; the face
+        // failure sits inside the post-onHttpSuccess business-code
+        // comparison, so the code value itself is the missing fact.
+        // Only the three bean getters below are hooked; callbacks
+        // append the return value to a log file in the guest files
+        // dir and return it unchanged. retDesc/errorDesc are
+        // deliberately NOT hooked (server text, not needed).
+        // ------------------------------------------------------------
+
+        @JvmStatic
+        external fun nativeLsplantInitResult(): Boolean
+
+        @JvmStatic
+        external fun nativeLsplantHook(
+            target: java.lang.reflect.Method,
+            hooker: Any,
+            callback: java.lang.reflect.Method
+        ): java.lang.reflect.Method?
+
+        /**
+         * LSPlant callback holder. [callback] must keep the exact
+         * signature `public Object callback(Object[])`; args[0] is
+         * the receiver. [backup] is set to the original method
+         * returned by nativeLsplantHook before any call can arrive
+         * (hook install happens long before the user reaches the
+         * face page; the null-backup path returns null, which the
+         * caller would see as a null code — logged as such).
+         */
+        class RetCodeHooker(
+            private val label: String,
+            private val logFile: java.io.File
+        ) {
+            @Volatile
+            var backup: java.lang.reflect.Method? = null
+
+            fun callback(args: Array<Any?>): Any? {
+                val result = try {
+                    backup?.invoke(args[0])
+                } catch (t: Throwable) {
+                    append("label=$label backupThrew=${t.javaClass.simpleName}")
+                    throw t
+                }
+                append(
+                    "label=$label value=$result" +
+                        " thread=${Thread.currentThread().name}" +
+                        " wall=${System.currentTimeMillis()}"
+                )
+                return result
+            }
+
+            private fun append(line: String) {
+                try {
+                    synchronized(logFile) {
+                        logFile.appendText(line + "\n")
+                    }
+                } catch (_: Throwable) {
+                    // Never let logging break the guest call.
+                }
+            }
+        }
+
+        private val retCodeTargets = listOf(
+            Triple(
+                "com.cmccit.common_base.modulebridge.bean.http.ResponseForBridge",
+                "getRetCode", "retCode"
+            ),
+            Triple(
+                "com.cmccit.common_base.modulebridge.bean.http.ErrorForBridge",
+                "getBusCode", "busCode"
+            ),
+            Triple(
+                "com.cmccit.common_base.modulebridge.bean.http.ErrorForBridge",
+                "getStatusCode", "statusCode"
+            )
+        )
+
+        // Keep hookers reachable for the process lifetime.
+        private val installedHookers = mutableListOf<RetCodeHooker>()
+        private val installedLabels = mutableSetOf<String>()
+
+        /**
+         * Install the retCode hooks against classes loaded by
+         * [guestClassLoader]. Blocking (class loading may trigger
+         * shell decryption) — call from a background thread.
+         * Returns a one-line status for the breadcrumb.
+         */
+        @JvmStatic
+        fun installRetCodeHooks(
+            guestClassLoader: ClassLoader,
+            logFile: java.io.File
+        ): String {
+            if (!nativeLibLoaded) return "v158-lsplant lib-not-loaded"
+            val initOk = try {
+                nativeLsplantInitResult()
+            } catch (t: Throwable) {
+                return "v158-lsplant init-check-threw ${t.javaClass.simpleName}"
+            }
+            if (!initOk) return "v158-lsplant init-failed"
+            val results = mutableListOf<String>()
+            for ((className, methodName, label) in retCodeTargets) {
+                val already = synchronized(installedLabels) { label in installedLabels }
+                if (already) {
+                    results.add("$label=ok")
+                    continue
+                }
+                try {
+                    val clazz = Class.forName(className, false, guestClassLoader)
+                    val target = clazz.getDeclaredMethod(methodName)
+                    val hooker = RetCodeHooker(label, logFile)
+                    val callback = RetCodeHooker::class.java
+                        .getDeclaredMethod("callback", Array<Any?>::class.java)
+                    val backup = nativeLsplantHook(target, hooker, callback)
+                    if (backup != null) {
+                        hooker.backup = backup
+                        synchronized(installedHookers) { installedHookers.add(hooker) }
+                        synchronized(installedLabels) { installedLabels.add(label) }
+                        results.add("$label=ok")
+                    } else {
+                        results.add("$label=hook-null")
+                    }
+                } catch (t: Throwable) {
+                    results.add("$label=threw-${t.javaClass.simpleName}")
+                }
+            }
+            try {
+                synchronized(logFile) {
+                    logFile.appendText(
+                        "label=install value=${results.joinToString(",")}" +
+                            " wall=${System.currentTimeMillis()}\n"
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+            return "v158-lsplant " + results.joinToString(" ")
+        }
     }
 
     fun initialize() {

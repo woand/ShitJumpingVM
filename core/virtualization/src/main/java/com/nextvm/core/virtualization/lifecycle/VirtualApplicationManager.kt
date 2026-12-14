@@ -523,6 +523,37 @@ class VirtualApplicationManager @Inject constructor(
                     StateProbe.schedule(packageName, fwApp.filesDir)
                     WebViewWatch.schedule(packageName, fwApp.filesDir)
                     WebViewWarmup.schedule(packageName, fwApp.filesDir)
+                    // v158: LSPlant retCode hooks, CM-gated. Install
+                    // on a background thread (guest class loading may
+                    // trigger shell decryption) with retries; status
+                    // lands in the breadcrumb + v158-retcode.log.
+                    if (packageName == "com.greenpoint.android.mc10086.activity") {
+                        val guestCl = classLoader
+                        val logFile = java.io.File(fwApp.filesDir, "v158-retcode.log")
+                        Thread({
+                            var attempt = 0
+                            while (attempt < 10) {
+                                attempt++
+                                val status = try {
+                                    NativeHookBridge.installRetCodeHooks(guestCl, logFile)
+                                } catch (t: Throwable) {
+                                    "v158-lsplant install-threw ${t.javaClass.simpleName}"
+                                }
+                                GuestBreadcrumb.log("$status attempt=$attempt")
+                                if (status.contains("retCode=ok") &&
+                                    status.contains("busCode=ok") &&
+                                    status.contains("statusCode=ok")
+                                ) {
+                                    break
+                                }
+                                try {
+                                    Thread.sleep(3000)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                            }
+                        }, "v158-lsplant-install").apply { isDaemon = true }.start()
+                    }
                     return fwApp
                 }
                 GuestBreadcrumb.log("framework path returned null, falling back to legacy bind")
