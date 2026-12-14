@@ -220,76 +220,107 @@ class NativeHookBridge @Inject constructor() {
         private val installedTargets = mutableListOf<Pair<Class<*>, String>>()
 
         /**
-         * Install the retCode hooks against classes loaded by
-         * [guestClassLoader]. Blocking (class loading may trigger
-         * shell decryption) — call from a background thread.
-         * Returns a one-line status for the breadcrumb, including
-         * class/classloader identity hashes (v159 diagnostic).
+         * Install the retCode hooks against classes resolved
+         * through every loader in [loaders] (label to loader),
+         * walking each loader's parent chain. Blocking (class
+         * loading may trigger shell decryption) — call from a
+         * background thread. Returns a one-line status for the
+         * breadcrumb, including class/classloader identity
+         * hashes.
+         *
+         * v160: v159 evidence (session 5698) refuted the simple
+         * late-install hypothesis — five attempts resolved the
+         * same Class object (sameCl=true) yet the hooks never
+         * fired in the login-restarted process, while they fire
+         * in the first process. Remaining explanation: the app
+         * calls a copy defined by another classloader (shell
+         * decryption path), invisible to Class.forName(guestCl).
+         * Resolving through several loaders plus parent chains
+         * and hooking every distinct Class object (dedup by
+         * identity) covers each copy; the status line records
+         * how many copies exist and who defines them.
          */
         @JvmStatic
         fun installRetCodeHooks(
-            guestClassLoader: ClassLoader,
+            loaders: List<Pair<String, ClassLoader?>>,
             logFile: java.io.File
         ): String {
-            if (!nativeLibLoaded) return "v159-lsplant lib-not-loaded"
+            if (!nativeLibLoaded) return "v160-lsplant lib-not-loaded"
             val initOk = try {
                 nativeLsplantInitResult()
             } catch (t: Throwable) {
-                return "v159-lsplant init-check-threw ${t.javaClass.simpleName}"
+                return "v160-lsplant init-check-threw ${t.javaClass.simpleName}"
             }
-            if (!initOk) return "v159-lsplant init-failed"
-            val guestClId = System.identityHashCode(guestClassLoader)
-                .toString(16)
+            if (!initOk) return "v160-lsplant init-failed"
+            // Expand to parent chains, dedup loader objects.
+            val expanded = mutableListOf<Pair<String, ClassLoader>>()
+            val seenLoaders = mutableListOf<ClassLoader>()
+            for ((label, loader) in loaders) {
+                var cur = loader
+                var depth = 0
+                while (cur != null && depth < 8) {
+                    if (seenLoaders.none { it === cur }) {
+                        seenLoaders.add(cur)
+                        val via = if (depth == 0) label else "$label^$depth"
+                        expanded.add(via to cur)
+                    }
+                    cur = cur.parent
+                    depth++
+                }
+            }
             val results = mutableListOf<String>()
             for ((className, methodName, label) in retCodeTargets) {
-                try {
-                    val clazz = Class.forName(className, false, guestClassLoader)
-                    val clsId = System.identityHashCode(clazz).toString(16)
-                    val loader = clazz.classLoader
-                    val clId = System.identityHashCode(loader).toString(16)
-                    val clName = loader?.javaClass?.simpleName ?: "boot"
-                    val sameCl = loader === guestClassLoader
-                    val diag = "cls=$clsId cl=$clId/$clName sameCl=$sameCl"
-                    val already = synchronized(installedTargets) {
-                        installedTargets.any {
-                            it.first === clazz && it.second == methodName
+                for ((via, loader) in expanded) {
+                    try {
+                        val clazz = Class.forName(className, false, loader)
+                        val clsId = System.identityHashCode(clazz).toString(16)
+                        val definer = clazz.classLoader
+                        val clId = System.identityHashCode(definer).toString(16)
+                        val clName = definer?.javaClass?.simpleName ?: "boot"
+                        val diag = "via=$via cls=$clsId cl=$clId/$clName"
+                        val already = synchronized(installedTargets) {
+                            installedTargets.any {
+                                it.first === clazz && it.second == methodName
+                            }
                         }
-                    }
-                    if (already) {
-                        results.add("$label=ok-same $diag")
-                        continue
-                    }
-                    val target = clazz.getDeclaredMethod(methodName)
-                    val hooker = RetCodeHooker(label, logFile)
-                    val callback = RetCodeHooker::class.java
-                        .getDeclaredMethod("callback", Array<Any?>::class.java)
-                    val backup = nativeLsplantHook(target, hooker, callback)
-                    if (backup != null) {
-                        hooker.backup = backup
-                        synchronized(installedHookers) { installedHookers.add(hooker) }
-                        synchronized(installedTargets) {
-                            installedTargets.add(clazz to methodName)
+                        if (already) {
+                            results.add("$label=ok-same $diag")
+                            continue
                         }
-                        results.add("$label=ok $diag")
-                    } else {
-                        results.add("$label=hook-null $diag")
+                        val target = clazz.getDeclaredMethod(methodName)
+                        val hooker = RetCodeHooker(label, logFile)
+                        val callback = RetCodeHooker::class.java
+                            .getDeclaredMethod("callback", Array<Any?>::class.java)
+                        val backup = nativeLsplantHook(target, hooker, callback)
+                        if (backup != null) {
+                            hooker.backup = backup
+                            synchronized(installedHookers) {
+                                installedHookers.add(hooker)
+                            }
+                            synchronized(installedTargets) {
+                                installedTargets.add(clazz to methodName)
+                            }
+                            results.add("$label=ok $diag")
+                        } else {
+                            results.add("$label=hook-null $diag")
+                        }
+                    } catch (t: Throwable) {
+                        results.add(
+                            "$label=threw-${t.javaClass.simpleName} via=$via"
+                        )
                     }
-                } catch (t: Throwable) {
-                    results.add("$label=threw-${t.javaClass.simpleName}")
                 }
             }
             try {
                 synchronized(logFile) {
                     logFile.appendText(
                         "label=install value=${results.joinToString(",")}" +
-                            " guestCl=$guestClId" +
                             " wall=${System.currentTimeMillis()}\n"
                     )
                 }
             } catch (_: Throwable) {
             }
-            return "v159-lsplant guestCl=$guestClId " +
-                results.joinToString(" ")
+            return "v160-lsplant " + results.joinToString(" ")
         }
     }
 
