@@ -263,15 +263,16 @@ class NativeHookBridge @Inject constructor() {
         @JvmStatic
         fun installRetCodeHooks(
             loaders: List<Pair<String, ClassLoader?>>,
-            logFile: java.io.File
+            logFile: java.io.File,
+            activityClass: Class<*>? = null
         ): String {
-            if (!nativeLibLoaded) return "v162-lsplant lib-not-loaded"
+            if (!nativeLibLoaded) return "v163-lsplant lib-not-loaded"
             val initOk = try {
                 nativeLsplantInitResult()
             } catch (t: Throwable) {
-                return "v162-lsplant init-check-threw ${t.javaClass.simpleName}"
+                return "v163-lsplant init-check-threw ${t.javaClass.simpleName}"
             }
-            if (!initOk) return "v162-lsplant init-failed"
+            if (!initOk) return "v163-lsplant init-failed"
             // Expand to parent chains, dedup loader objects.
             val expanded = mutableListOf<Pair<String, ClassLoader>>()
             val seenLoaders = mutableListOf<ClassLoader>()
@@ -318,7 +319,7 @@ class NativeHookBridge @Inject constructor() {
             try {
                 val lines = mutableListOf<String>()
                 for ((via, loader) in expanded) {
-                    val defined = definedClasses(loader)
+                    val (defined, reason) = definedClasses(loader)
                     var matched = 0
                     for (clazz in defined) {
                         if (clazz.name in targetNames) {
@@ -329,7 +330,17 @@ class NativeHookBridge @Inject constructor() {
                     }
                     lines.add(
                         "label=classes via=$via defined=${defined.size} " +
-                            "matched=$matched"
+                            "matched=$matched reason=$reason"
+                    )
+                }
+                // v163: activity instance's actual class identity.
+                if (activityClass != null) {
+                    lines.add(
+                        "label=actclass name=${activityClass.name} " +
+                            "cls=${System.identityHashCode(activityClass).toString(16)} " +
+                            "cl=${System.identityHashCode(activityClass.classLoader).toString(16)}/" +
+                            (activityClass.classLoader?.javaClass?.simpleName
+                                ?: "boot")
                     )
                 }
                 for ((name, list) in copies) {
@@ -369,6 +380,14 @@ class NativeHookBridge @Inject constructor() {
                     if (candidates.none { it.second === clazz }) {
                         candidates.add(via to clazz)
                     }
+                }
+                // v163: the activity instance's actual class is
+                // by construction the copy the shell loaded.
+                if (activityClass != null &&
+                    activityClass.name == className &&
+                    candidates.none { it.second === activityClass }
+                ) {
+                    candidates.add("actClass" to activityClass)
                 }
                 for ((via, clazz) in candidates) {
                     try {
@@ -419,7 +438,7 @@ class NativeHookBridge @Inject constructor() {
                 }
             } catch (_: Throwable) {
             }
-            return "v162-lsplant " + results.joinToString(" ")
+            return "v163-lsplant " + results.joinToString(" ")
         }
 
         // v161: reflect DexPathList.dexElements of a loader;
@@ -454,9 +473,12 @@ class NativeHookBridge @Inject constructor() {
             }
         }
 
-        // v162: snapshot of ClassLoader.classes (classes this
-        // loader defined). Empty on any reflection failure.
-        private fun definedClasses(loader: ClassLoader): List<Class<*>> {
+        // v162/v163: snapshot of ClassLoader.classes (classes
+        // this loader defined) plus failure reason. v162
+        // evidence: defined=0 everywhere, reason swallowed.
+        private fun definedClasses(
+            loader: ClassLoader
+        ): Pair<List<Class<*>>, String> {
             return try {
                 var cls: Class<*>? = loader.javaClass
                 var field: java.lang.reflect.Field? = null
@@ -468,15 +490,19 @@ class NativeHookBridge @Inject constructor() {
                     }
                     cls = cls.superclass
                 }
-                if (field == null) return emptyList()
+                if (field == null) return emptyList<Class<*>>() to "no-field"
                 field.isAccessible = true
-                val vector = field.get(loader) as? java.util.Vector<*>
-                    ?: return emptyList()
-                synchronized(vector) {
+                val raw = field.get(loader)
+                    ?: return emptyList<Class<*>>() to "null-value"
+                val vector = raw as? java.util.Vector<*>
+                    ?: return emptyList<Class<*>>() to
+                        "not-vector-${raw.javaClass.simpleName}"
+                val list = synchronized(vector) {
                     vector.filterIsInstance<Class<*>>()
                 }
-            } catch (_: Throwable) {
-                emptyList()
+                list to "ok"
+            } catch (t: Throwable) {
+                emptyList<Class<*>>() to "threw-${t.javaClass.simpleName}"
             }
         }
     }
