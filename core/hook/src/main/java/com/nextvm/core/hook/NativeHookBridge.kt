@@ -208,35 +208,57 @@ class NativeHookBridge @Inject constructor() {
 
         // Keep hookers reachable for the process lifetime.
         private val installedHookers = mutableListOf<RetCodeHooker>()
-        private val installedLabels = mutableSetOf<String>()
+
+        // v159: dedup by declaring-class identity, not label.
+        // v158 evidence: in the login-restarted process the hooks
+        // installed ok but never fired, while in the first process
+        // they fired — leading hypothesis is that Class.forName
+        // loaded a different copy of the bean class than the one
+        // the app calls (shell loads real dex via another path).
+        // If a later install attempt resolves a different Class
+        // object for the same label, hook that copy too.
+        private val installedTargets = mutableListOf<Pair<Class<*>, String>>()
 
         /**
          * Install the retCode hooks against classes loaded by
          * [guestClassLoader]. Blocking (class loading may trigger
          * shell decryption) — call from a background thread.
-         * Returns a one-line status for the breadcrumb.
+         * Returns a one-line status for the breadcrumb, including
+         * class/classloader identity hashes (v159 diagnostic).
          */
         @JvmStatic
         fun installRetCodeHooks(
             guestClassLoader: ClassLoader,
             logFile: java.io.File
         ): String {
-            if (!nativeLibLoaded) return "v158-lsplant lib-not-loaded"
+            if (!nativeLibLoaded) return "v159-lsplant lib-not-loaded"
             val initOk = try {
                 nativeLsplantInitResult()
             } catch (t: Throwable) {
-                return "v158-lsplant init-check-threw ${t.javaClass.simpleName}"
+                return "v159-lsplant init-check-threw ${t.javaClass.simpleName}"
             }
-            if (!initOk) return "v158-lsplant init-failed"
+            if (!initOk) return "v159-lsplant init-failed"
+            val guestClId = System.identityHashCode(guestClassLoader)
+                .toString(16)
             val results = mutableListOf<String>()
             for ((className, methodName, label) in retCodeTargets) {
-                val already = synchronized(installedLabels) { label in installedLabels }
-                if (already) {
-                    results.add("$label=ok")
-                    continue
-                }
                 try {
                     val clazz = Class.forName(className, false, guestClassLoader)
+                    val clsId = System.identityHashCode(clazz).toString(16)
+                    val loader = clazz.classLoader
+                    val clId = System.identityHashCode(loader).toString(16)
+                    val clName = loader?.javaClass?.simpleName ?: "boot"
+                    val sameCl = loader === guestClassLoader
+                    val diag = "cls=$clsId cl=$clId/$clName sameCl=$sameCl"
+                    val already = synchronized(installedTargets) {
+                        installedTargets.any {
+                            it.first === clazz && it.second == methodName
+                        }
+                    }
+                    if (already) {
+                        results.add("$label=ok-same $diag")
+                        continue
+                    }
                     val target = clazz.getDeclaredMethod(methodName)
                     val hooker = RetCodeHooker(label, logFile)
                     val callback = RetCodeHooker::class.java
@@ -245,10 +267,12 @@ class NativeHookBridge @Inject constructor() {
                     if (backup != null) {
                         hooker.backup = backup
                         synchronized(installedHookers) { installedHookers.add(hooker) }
-                        synchronized(installedLabels) { installedLabels.add(label) }
-                        results.add("$label=ok")
+                        synchronized(installedTargets) {
+                            installedTargets.add(clazz to methodName)
+                        }
+                        results.add("$label=ok $diag")
                     } else {
-                        results.add("$label=hook-null")
+                        results.add("$label=hook-null $diag")
                     }
                 } catch (t: Throwable) {
                     results.add("$label=threw-${t.javaClass.simpleName}")
@@ -258,12 +282,14 @@ class NativeHookBridge @Inject constructor() {
                 synchronized(logFile) {
                     logFile.appendText(
                         "label=install value=${results.joinToString(",")}" +
+                            " guestCl=$guestClId" +
                             " wall=${System.currentTimeMillis()}\n"
                     )
                 }
             } catch (_: Throwable) {
             }
-            return "v158-lsplant " + results.joinToString(" ")
+            return "v159-lsplant guestCl=$guestClId " +
+                results.joinToString(" ")
         }
     }
 

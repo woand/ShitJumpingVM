@@ -523,13 +523,19 @@ class VirtualApplicationManager @Inject constructor(
                     StateProbe.schedule(packageName, fwApp.filesDir)
                     WebViewWatch.schedule(packageName, fwApp.filesDir)
                     WebViewWarmup.schedule(packageName, fwApp.filesDir)
-                    // v158: LSPlant retCode hooks, CM-gated. Install
-                    // on a background thread (guest class loading may
-                    // trigger shell decryption) with retries; status
-                    // lands in the breadcrumb + v158-retcode.log.
+                    // v158/v159: LSPlant retCode hooks, CM-gated.
+                    // Install on a background thread (guest class
+                    // loading may trigger shell decryption) with
+                    // retries; status lands in the breadcrumb +
+                    // v159-retcode.log. v159 also re-attempts at
+                    // LoginActivity/AuthenticationActivity resume
+                    // (see registerBreadcrumbCallbacks): in the
+                    // login-restarted process the bind-time hooks
+                    // never fired, hypothesis being a different
+                    // Class object than the app calls.
                     if (packageName == "com.greenpoint.android.mc10086.activity") {
                         val guestCl = classLoader
-                        val logFile = java.io.File(fwApp.filesDir, "v158-retcode.log")
+                        val logFile = java.io.File(fwApp.filesDir, "v159-retcode.log")
                         Thread({
                             var attempt = 0
                             while (attempt < 10) {
@@ -537,9 +543,9 @@ class VirtualApplicationManager @Inject constructor(
                                 val status = try {
                                     NativeHookBridge.installRetCodeHooks(guestCl, logFile)
                                 } catch (t: Throwable) {
-                                    "v158-lsplant install-threw ${t.javaClass.simpleName}"
+                                    "v159-lsplant install-threw ${t.javaClass.simpleName}"
                                 }
-                                GuestBreadcrumb.log("$status attempt=$attempt")
+                                GuestBreadcrumb.log("$status attempt=$attempt where=bind")
                                 if (status.contains("retCode=ok") &&
                                     status.contains("busCode=ok") &&
                                     status.contains("statusCode=ok")
@@ -552,7 +558,7 @@ class VirtualApplicationManager @Inject constructor(
                                     break
                                 }
                             }
-                        }, "v158-lsplant-install").apply { isDaemon = true }.start()
+                        }, "v159-lsplant-install").apply { isDaemon = true }.start()
                     }
                     return fwApp
                 }
@@ -762,6 +768,25 @@ class VirtualApplicationManager @Inject constructor(
         }
     }
 
+    // v159: late LSPlant retCode hook attempt at LoginActivity /
+    // AuthenticationActivity resume, when the app has surely
+    // loaded its bridge classes itself. Dedup is by Class-object
+    // identity inside installRetCodeHooks, so a different copy
+    // resolved now gets hooked as well. CM-gated by the activity
+    // class names at the call sites.
+    private fun installRetCodeHooksLate(app: Application, where: String) {
+        val guestCl = app.classLoader ?: return
+        val logFile = java.io.File(app.filesDir, "v159-retcode.log")
+        Thread({
+            val status = try {
+                NativeHookBridge.installRetCodeHooks(guestCl, logFile)
+            } catch (t: Throwable) {
+                "v159-lsplant install-threw ${t.javaClass.simpleName}"
+            }
+            GuestBreadcrumb.log("$status where=$where")
+        }, "v159-lsplant-late").apply { isDaemon = true }.start()
+    }
+
     private fun registerBreadcrumbCallbacks(app: Application) {
         startWatchdog()
         try {
@@ -782,6 +807,14 @@ class VirtualApplicationManager @Inject constructor(
                             "com.cmccit.loginmodule.ac.LoginActivity"
                         ) {
                             startV157LoadTrace()
+                            // v159: late retCode hook attempt.
+                            installRetCodeHooksLate(app, "login-created")
+                        }
+                        if (a.javaClass.name ==
+                            "com.mc10086.cmcc.authentication.common.AuthenticationActivity"
+                        ) {
+                            // v159: late retCode hook attempt.
+                            installRetCodeHooksLate(app, "auth-created")
                         }
                         if (!firstActivityProbed) {
                             firstActivityProbed = true
@@ -807,6 +840,14 @@ class VirtualApplicationManager @Inject constructor(
                             "com.cmccit.loginmodule.ac.LoginActivity"
                         ) {
                             startV157LoadTrace()
+                            // v159: late retCode hook attempt.
+                            installRetCodeHooksLate(app, "login-resume")
+                        }
+                        if (a.javaClass.name ==
+                            "com.mc10086.cmcc.authentication.common.AuthenticationActivity"
+                        ) {
+                            // v159: late retCode hook attempt.
+                            installRetCodeHooksLate(app, "auth-resume")
                         }
                         // v124: every resume re-checks the login button
                         // (fragment tab switches do not resume a new
