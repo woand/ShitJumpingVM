@@ -160,7 +160,8 @@ class NativeHookBridge @Inject constructor() {
          */
         class RetCodeHooker(
             private val label: String,
-            private val logFile: java.io.File
+            private val logFile: java.io.File,
+            private val logValue: Boolean = true
         ) {
             @Volatile
             var backup: java.lang.reflect.Method? = null
@@ -173,7 +174,7 @@ class NativeHookBridge @Inject constructor() {
                     throw t
                 }
                 append(
-                    "label=$label value=$result" +
+                    "label=$label value=${if (logValue) result else "<fired>"}" +
                         " thread=${Thread.currentThread().name}" +
                         " wall=${System.currentTimeMillis()}"
                 )
@@ -191,18 +192,37 @@ class NativeHookBridge @Inject constructor() {
             }
         }
 
+        // className, methodName, label, logValue
         private val retCodeTargets = listOf(
-            Triple(
+            arrayOf(
                 "com.cmccit.common_base.modulebridge.bean.http.ResponseForBridge",
-                "getRetCode", "retCode"
+                "getRetCode", "retCode", "true"
             ),
-            Triple(
+            arrayOf(
                 "com.cmccit.common_base.modulebridge.bean.http.ErrorForBridge",
-                "getBusCode", "busCode"
+                "getBusCode", "busCode", "true"
             ),
-            Triple(
+            arrayOf(
                 "com.cmccit.common_base.modulebridge.bean.http.ErrorForBridge",
-                "getStatusCode", "statusCode"
+                "getStatusCode", "statusCode", "true"
+            ),
+            // v161 control hooks: decide class-copy vs
+            // LSPlant/process-wide non-firing in the
+            // login-restarted process. LoginActivity.onResume
+            // surely runs there; isSuccess/getThrowable are on
+            // the same bean classes as the value targets.
+            // getThrowable value is not logged (fired-only).
+            arrayOf(
+                "com.cmccit.loginmodule.ac.LoginActivity",
+                "onResume", "ctl-loginResume", "false"
+            ),
+            arrayOf(
+                "com.cmccit.common_base.modulebridge.bean.http.ResponseForBridge",
+                "isSuccess", "ctl-isSuccess", "true"
+            ),
+            arrayOf(
+                "com.cmccit.common_base.modulebridge.bean.http.ErrorForBridge",
+                "getThrowable", "ctl-errThrowable", "false"
             )
         )
 
@@ -245,13 +265,13 @@ class NativeHookBridge @Inject constructor() {
             loaders: List<Pair<String, ClassLoader?>>,
             logFile: java.io.File
         ): String {
-            if (!nativeLibLoaded) return "v160-lsplant lib-not-loaded"
+            if (!nativeLibLoaded) return "v161-lsplant lib-not-loaded"
             val initOk = try {
                 nativeLsplantInitResult()
             } catch (t: Throwable) {
-                return "v160-lsplant init-check-threw ${t.javaClass.simpleName}"
+                return "v161-lsplant init-check-threw ${t.javaClass.simpleName}"
             }
-            if (!initOk) return "v160-lsplant init-failed"
+            if (!initOk) return "v161-lsplant init-failed"
             // Expand to parent chains, dedup loader objects.
             val expanded = mutableListOf<Pair<String, ClassLoader>>()
             val seenLoaders = mutableListOf<ClassLoader>()
@@ -268,8 +288,29 @@ class NativeHookBridge @Inject constructor() {
                     depth++
                 }
             }
+            // v161: dexElements diagnostic per expanded loader,
+            // written to the log file only (status stays short).
+            try {
+                val lines = mutableListOf<String>()
+                for ((via, loader) in expanded) {
+                    lines.add(
+                        "label=dexelements via=$via " +
+                            "loader=${loader.javaClass.name} " +
+                            "id=${System.identityHashCode(loader).toString(16)} " +
+                            describeDexElements(loader)
+                    )
+                }
+                synchronized(logFile) {
+                    logFile.appendText(lines.joinToString("\n") + "\n")
+                }
+            } catch (_: Throwable) {
+            }
             val results = mutableListOf<String>()
-            for ((className, methodName, label) in retCodeTargets) {
+            for (target in retCodeTargets) {
+                val className = target[0]
+                val methodName = target[1]
+                val label = target[2]
+                val logValue = target[3] == "true"
                 for ((via, loader) in expanded) {
                     try {
                         val clazz = Class.forName(className, false, loader)
@@ -288,7 +329,7 @@ class NativeHookBridge @Inject constructor() {
                             continue
                         }
                         val target = clazz.getDeclaredMethod(methodName)
-                        val hooker = RetCodeHooker(label, logFile)
+                        val hooker = RetCodeHooker(label, logFile, logValue)
                         val callback = RetCodeHooker::class.java
                             .getDeclaredMethod("callback", Array<Any?>::class.java)
                         val backup = nativeLsplantHook(target, hooker, callback)
@@ -320,7 +361,39 @@ class NativeHookBridge @Inject constructor() {
                 }
             } catch (_: Throwable) {
             }
-            return "v160-lsplant " + results.joinToString(" ")
+            return "v161-lsplant " + results.joinToString(" ")
+        }
+
+        // v161: reflect DexPathList.dexElements of a loader;
+        // returns count + element descriptions (paths only).
+        private fun describeDexElements(loader: ClassLoader): String {
+            return try {
+                var cls: Class<*>? = loader.javaClass
+                var pathListField: java.lang.reflect.Field? = null
+                while (cls != null && pathListField == null) {
+                    pathListField = try {
+                        cls.getDeclaredField("pathList")
+                    } catch (_: NoSuchFieldException) {
+                        null
+                    }
+                    cls = cls.superclass
+                }
+                if (pathListField == null) return "pathList=none"
+                pathListField.isAccessible = true
+                val pathList = pathListField.get(loader)
+                    ?: return "pathList=null"
+                val dexField = pathList.javaClass
+                    .getDeclaredField("dexElements")
+                dexField.isAccessible = true
+                val elements = dexField.get(pathList) as? Array<*>
+                    ?: return "dexElements=null"
+                val desc = elements.joinToString(";") { el ->
+                    el?.toString()?.take(160) ?: "null"
+                }
+                "dexElements=${elements.size} [$desc]"
+            } catch (t: Throwable) {
+                "dexElements=threw-${t.javaClass.simpleName}"
+            }
         }
     }
 
